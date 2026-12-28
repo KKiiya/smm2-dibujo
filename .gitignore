@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+
+# Calibración local (depende de cada pantalla)
+calibracion.json
+
+# Imágenes de entrada, vistas previas y capturas
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp

@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""
+dibujar_smm2.py
+Dibuja una imagen en el lienzo de comentarios de Super Mario Maker 2 que corre en Ryujinx.
+Funciona en Linux (X11) y en Windows.
+
+Cómo funciona
+  1. Convierte la imagen a los 17 colores de la paleta del juego (320 x 180 píxeles).
+  2. Lee el lienzo actual con una captura de pantalla.
+  3. Dibuja con el lápiz de 1 px solo lo que falta, por filas, un color a la vez.
+     Borra con el borrador de 1 px lo que sobra.
+  4. Vuelve a capturar, compara píxel por píxel y corrige. Repite hasta que coincida.
+
+Requisitos
+  - Pillow y numpy (pip install -r requirements.txt).
+  - Linux: sesión X11, python-xlib y xdotool. i3-msg es opcional (cambia de workspace).
+  - Windows: nada más; usa la API de Windows con ctypes.
+  - Ryujinx en pantalla completa (F11), sin barra de menú ni barra de estado visibles.
+  - Ryujinx con "acceso directo al mouse" DESACTIVADO (así el clic izquierdo es toque de pantalla).
+  - El juego abierto en la pantalla de dibujo de comentarios.
+
+Calibrado con Ryujinx 1.1.7 nightly (2026-12-28) y SMM2 v3.0.3. Si cambia la versión,
+revisa con --diagnostico antes de dibujar.
+
+Durante el dibujo no muevas el mouse: si el script detecta movimiento, se detiene.
+Ctrl+C también lo detiene de forma segura (suelta el botón del mouse).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import re
+import time
+
+import numpy as np
+from PIL import Image, ImageOps
+
+ES_WINDOWS = sys.platform.startswith("win")
+
+# --------------------------------------------------------------------------------------
+# Constantes del juego
+# --------------------------------------------------------------------------------------
+LIENZO_W, LIENZO_H = 320, 180
+
+# Toque de Ryujinx (espacio 1280x720) -> píxel del lienzo. Medido con barridos:
+#   columna p recibe los toques x = 2p+319 y 2p+320 ; fila q recibe y = 2q+157 y 2q+158
+TOQUE_X0, TOQUE_Y0 = 319, 157
+
+# Posición del lienzo dentro de la imagen del juego (fracciones del ancho/alto).
+# x: 480..1440 de 1920 ; y: 237..777 de 1080 (en 1080p, 3 px de pantalla por píxel del lienzo)
+LIENZO_U0, LIENZO_V0 = 0.25, 79.0 / 360.0
+
+# nombre, RGB, centro del círculo en coordenadas del juego (1280x720)
+PALETA = [
+    ("rojo",         (255, 0, 0),     (316.6, 606.0)),
+    ("crema",        (255, 244, 208), (397.6, 606.0)),
+    ("amarillo",     (255, 255, 0),   (478.6, 606.0)),
+    ("verde",        (0, 255, 0),     (559.6, 606.0)),
+    ("cian",         (0, 255, 255),   (639.6, 606.0)),
+    ("lila",         (188, 99, 255),  (720.6, 606.0)),
+    ("rosado",       (255, 193, 255), (801.6, 606.0)),
+    ("gris",         (188, 188, 188), (882.6, 606.0)),
+    ("blanco",       (255, 255, 255), (962.6, 606.0)),
+    ("rojo_oscuro",  (188, 0, 0),     (356.6, 658.0)),
+    ("cafe",         (173, 128, 71),  (437.6, 658.0)),
+    ("naranja",      (255, 193, 0),   (518.6, 658.0)),
+    ("verde_oscuro", (0, 188, 0),     (599.6, 658.0)),
+    ("azul",         (0, 0, 255),     (679.6, 658.0)),
+    ("morado",       (137, 0, 188),   (760.6, 658.0)),
+    ("magenta",      (188, 0, 137),   (841.6, 658.0)),
+    ("negro",        (0, 0, 0),       (922.6, 658.0)),
+]
+NOMBRES = [p[0] for p in PALETA]
+RGB = np.array([p[1] for p in PALETA], dtype=np.int16)
+BLANCO = NOMBRES.index("blanco")
+RADIO_CIRCULO = 20.0  # en unidades del juego (el círculo mide ~25 de radio)
+
+BOTON_LAPIZ_1 = (646.2, 66.0)      # lápiz más fino
+BOTON_BORRADOR_1 = (974.4, 66.0)   # borrador más fino
+MUESTRA_FONDO_BOTON = (-19.0, 19.0)  # desplazamiento dentro del botón para leer su fondo
+
+TOLERANCIA_COLOR = 20  # diferencia máxima por canal para reconocer un color de la paleta
+RUTA_CALIBRACION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibracion.json")
+
+
+class Interrumpido(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------------------
+# Conversión de la imagen
+# --------------------------------------------------------------------------------------
+def _srgb_a_lab(rgb):
+    c = np.asarray(rgb, dtype=np.float64) / 255.0
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    m = np.array([[0.4124564, 0.3575761, 0.1804375],
+                  [0.2126729, 0.7151522, 0.0721750],
+                  [0.0193339, 0.1191920, 0.9503041]])
+    xyz = lin @ m.T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16.0 / 116.0)
+    return np.stack([116.0 * f[..., 1] - 16.0,
+                     500.0 * (f[..., 0] - f[..., 1]),
+                     200.0 * (f[..., 1] - f[..., 2])], axis=-1)
+
+
+# Tonos de referencia: además de su RGB exacto, cada color de la paleta "atrae" estos tonos.
+# La paleta de SMM2 tiene huecos grandes (no hay piel, celeste ni rosa medio), y la distancia
+# pura en CIELAB manda, por ejemplo, la piel al café. Con estas referencias cae en el crema.
+REFERENCIAS = {
+    "rojo":         [(236, 12, 36), (220, 40, 40)],
+    "rojo_oscuro":  [(172, 4, 28), (140, 20, 20)],
+    "crema":        [(255, 224, 189), (252, 216, 168), (244, 188, 140), (230, 170, 120)],
+    "cafe":         [(160, 110, 60), (148, 68, 28), (120, 80, 40), (108, 44, 20)],
+    "naranja":      [(255, 140, 0), (236, 148, 12)],
+    "amarillo":     [(250, 230, 60), (244, 212, 4)],
+    "verde":        [(40, 220, 60), (120, 230, 80)],
+    "cian":         [(100, 200, 255), (60, 196, 236), (4, 164, 220)],
+    "azul":         [(40, 60, 200), (20, 40, 140)],
+    "rosado":       [(255, 170, 200), (248, 160, 180), (240, 120, 160)],
+    "magenta":      [(200, 40, 140)],
+    "morado":       [(120, 40, 160)],
+    "lila":         [(180, 120, 220)],
+    "gris":         [(128, 128, 128), (200, 200, 200)],
+    "negro":        [(30, 30, 30)],
+}
+
+
+def _prototipos(permitidos, mapa_extra):
+    """Lista de (lab, índice de paleta) con los colores exactos, las referencias y el --mapa."""
+    rgb, idx = [], []
+    for k in permitidos:
+        rgb.append(PALETA[k][1]); idx.append(k)
+        for c in REFERENCIAS.get(NOMBRES[k], []):
+            rgb.append(c); idx.append(k)
+    for c, k in mapa_extra:
+        if k in permitidos:
+            rgb.append(c); idx.append(k)
+    return _srgb_a_lab(np.array(rgb)), np.array(idx)
+
+
+def cuantizar(rgb, permitidos, tramado, mapa_extra=()):
+    """rgb (h,w,3) uint8 -> índices de la paleta (h,w). Vecino más cercano en CIELAB entre
+    los colores de la paleta y sus tonos de referencia."""
+    lab_pro, idx_pro = _prototipos(permitidos, mapa_extra)
+    lab = _srgb_a_lab(rgb)
+    h, w, _ = lab.shape
+    if not tramado:
+        out = np.empty((h, w), dtype=np.int64)
+        for y0 in range(0, h, 64):  # por bloques de filas para no usar mucha memoria
+            d = ((lab[y0:y0 + 64, :, None, :] - lab_pro[None, None, :, :]) ** 2).sum(-1)
+            out[y0:y0 + 64] = idx_pro[d.argmin(-1)]
+        return out
+    lab_pal = _srgb_a_lab(RGB[permitidos])
+    out = np.zeros((h, w), dtype=np.int64)
+    lab = lab.copy()
+    for y in range(h):
+        for x in range(w):
+            v = lab[y, x]
+            k = int(((lab_pal - v) ** 2).sum(-1).argmin())
+            out[y, x] = permitidos[k]
+            e = v - lab_pal[k]
+            if x + 1 < w:
+                lab[y, x + 1] += e * 7 / 16
+            if y + 1 < h:
+                if x > 0:
+                    lab[y + 1, x - 1] += e * 3 / 16
+                lab[y + 1, x] += e * 5 / 16
+                if x + 1 < w:
+                    lab[y + 1, x + 1] += e * 1 / 16
+    return out
+
+
+def limpiar_bordes(idx, rgb, umbral=20.0, max_franja=3):
+    """Franja fina (1-3 px) de un color entre dos colores distintos, cuyo tono es solo la mezcla
+    de ambos (antialiasing): cada píxel toma el color del lado al que más se parece.
+    Se mide en RGB, que es donde ocurre la mezcla. Una línea real de otro color no está sobre
+    esa mezcla y se conserva."""
+    out = idx.copy()
+    for transpuesto in (False, True):
+        I = out.T if transpuesto else out          # vista: escribir en I modifica out
+        R = rgb.transpose(1, 0, 2) if transpuesto else rgb
+        n = I.shape[1]
+        for y in range(I.shape[0]):
+            fila = I[y].copy()
+            cortes = np.flatnonzero(np.diff(fila)) + 1
+            inicios = np.concatenate(([0], cortes))
+            fines = np.concatenate((cortes, [n]))
+            for i, j in zip(inicios, fines):
+                if i == 0 or j == n or j - i > max_franja:
+                    continue
+                A, B, P = fila[i - 1], fila[j], fila[i]
+                if A == B or P == A or P == B:
+                    continue
+                a, b = R[y, i - 1], R[y, j]
+                ab = b - a
+                den = max(float((ab ** 2).sum()), 1e-9)
+                tramo = R[y, i:j]
+                t = np.clip(((tramo - a) * ab).sum(-1) / den, 0, 1)
+                dist = np.sqrt(((a + t[:, None] * ab - tramo) ** 2).sum(-1))
+                if (dist <= umbral).all():
+                    I[y, i:j] = np.where(t < 0.5, A, B)
+    return out
+
+
+def preparar_objetivo(args):
+    """Devuelve la matriz objetivo (180,320) con índices de la paleta."""
+    fondo = NOMBRES.index(args.fondo)
+    objetivo = np.full((LIENZO_H, LIENZO_W), fondo, dtype=np.int64)
+    if args.limpiar:
+        objetivo[:] = BLANCO
+        return objetivo
+    permitidos = list(range(len(PALETA)))
+    if args.colores:
+        permitidos = [NOMBRES.index(c) for c in args.colores.split(",")]
+    im = ImageOps.exif_transpose(Image.open(args.imagen))
+    base = Image.new("RGBA", im.size, PALETA[fondo][1] + (255,))
+    im = Image.alpha_composite(base, im.convert("RGBA")).convert("RGB")
+
+    caja_w = args.ancho or LIENZO_W
+    caja_h = args.alto or LIENZO_H
+    iw, ih = im.size
+    if args.ajuste == "estirar":
+        w, h = caja_w, caja_h
+    elif args.ajuste == "cubrir":
+        esc = max(caja_w / iw, caja_h / ih)
+        w, h = max(caja_w, round(iw * esc)), max(caja_h, round(ih * esc))
+    else:  # contener
+        esc = min(caja_w / iw, caja_h / ih)
+        w, h = max(1, round(iw * esc)), max(1, round(ih * esc))
+    mapa_extra = []
+    for regla in filter(None, (args.mapa or "").split(";")):
+        try:
+            c, nombre = regla.split("=")
+            mapa_extra.append((tuple(int(v) for v in c.split(",")), NOMBRES.index(nombre.strip())))
+        except ValueError:
+            sys.exit(f"Regla de --mapa inválida: {regla!r} (formato: R,G,B=color)")
+
+    # Sin tramado: se convierte a la paleta a 4x y cada píxel final toma el color más repetido
+    # de su bloque. Así los bordes mezclados (piel + contorno negro) no generan colores falsos.
+    # Nunca se agranda con un filtro que genere halos: el factor solo baja si la imagen es chica.
+    f = 1 if (args.pixelado or args.tramado) else max(1, min(4, iw // w, ih // h))
+    if args.pixelado:
+        filtro = Image.NEAREST
+    elif iw >= w * f and ih >= h * f:
+        filtro = Image.BOX       # reducir: promedio, sin halos
+    else:
+        filtro = Image.BILINEAR  # agrandar: sin sobreoscilaciones
+    im = im.resize((w * f, h * f), filtro)
+    if args.ajuste == "cubrir":
+        x0, y0 = (w - caja_w) // 2 * f, (h - caja_h) // 2 * f
+        im = im.crop((x0, y0, x0 + caja_w * f, y0 + caja_h * f))
+        w, h = caja_w, caja_h
+    idx = cuantizar(np.asarray(im), permitidos, args.tramado, mapa_extra)
+    if f > 1:
+        bloques = idx.reshape(h, f, w, f)
+        votos = np.stack([(bloques == k).sum(axis=(1, 3)) for k in range(len(PALETA))])
+        idx = votos.argmax(0)
+    if not args.tramado and not args.sin_limpiar_bordes:
+        # la mezcla de colores (antialiasing) ocurre en RGB, así que se mide en RGB
+        rgb_final = np.asarray(im.resize((w, h), Image.BOX)).astype(np.float64)
+        idx = limpiar_bordes(idx, rgb_final)
+
+    px = args.x if args.x is not None else (LIENZO_W - w) // 2
+    py = args.y if args.y is not None else (LIENZO_H - h) // 2
+    # recorta lo que quede fuera del lienzo
+    sx0, sy0 = max(0, -px), max(0, -py)
+    dx0, dy0 = max(0, px), max(0, py)
+    cw = min(w - sx0, LIENZO_W - dx0)
+    ch = min(h - sy0, LIENZO_H - dy0)
+    if cw <= 0 or ch <= 0:
+        sys.exit("La imagen queda fuera del lienzo con esa posición.")
+    objetivo[dy0:dy0 + ch, dx0:dx0 + cw] = idx[sy0:sy0 + ch, sx0:sx0 + cw]
+    return objetivo
+
+
+def guardar_png(indices, ruta, escala=3):
+    rgb = RGB[np.clip(indices, 0, None)].astype(np.uint8)
+    rgb[indices < 0] = (255, 0, 255)
+    Image.fromarray(rgb).resize((LIENZO_W * escala, LIENZO_H * escala), Image.NEAREST).save(ruta)
+
+
+# --------------------------------------------------------------------------------------
+# Acceso al sistema: ventana, mouse y captura (Linux/X11 y Windows)
+# --------------------------------------------------------------------------------------
+class SistemaX11:
+    def __init__(self):
+        from Xlib import X, display
+        from Xlib.ext import xtest
+        self.X, self.xtest = X, xtest
+        self.d = display.Display()
+        self.root = self.d.screen().root
+
+    def buscar(self, titulo):
+        try:
+            ids = subprocess.check_output(["xdotool", "search", "--name", titulo], text=True).split()
+        except (OSError, subprocess.CalledProcessError):
+            ids = []
+        return int(ids[0]) if ids else None
+
+    def geometria(self, wid):
+        """Área de la ventana en coordenadas de pantalla: x, y, ancho, alto."""
+        g = subprocess.check_output(["xdotool", "getwindowgeometry", "--shell", str(wid)], text=True)
+        v = dict(l.split("=", 1) for l in g.split())
+        return int(v["X"]), int(v["Y"]), int(v["WIDTH"]), int(v["HEIGHT"])
+
+    def capturar(self, x, y, w, h):
+        raw = self.root.get_image(x, y, w, h, self.X.ZPixmap, 0xFFFFFFFF)
+        return Image.frombytes("RGB", (w, h), raw.data, "raw", "BGRX")
+
+    def activa(self, wid):
+        atom = self.d.intern_atom("_NET_ACTIVE_WINDOW")
+        prop = self.root.get_full_property(atom, self.X.AnyPropertyType)
+        return bool(prop) and prop.value[0] == wid
+
+    def enfocar(self, wid):
+        try:
+            subprocess.run(["i3-msg", "-q", f"[id={wid}] focus"], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            subprocess.run(["xdotool", "windowactivate", "--sync", str(wid)])
+
+    def mover(self, x, y):
+        self.xtest.fake_input(self.d, self.X.MotionNotify, x=int(x), y=int(y))
+        self.d.sync()
+
+    def boton(self, presionar):
+        self.xtest.fake_input(self.d, self.X.ButtonPress if presionar else self.X.ButtonRelease, 1)
+        self.d.sync()
+
+    def puntero(self):
+        p = self.root.query_pointer()
+        return p.root_x, p.root_y
+
+    def workspace_actual(self):
+        try:
+            ws = json.loads(subprocess.check_output(["i3-msg", "-t", "get_workspaces"], text=True))
+            return next((w["name"] for w in ws if w["focused"]), None)
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return None
+
+    def volver_workspace(self, nombre):
+        if nombre:
+            subprocess.run(["i3-msg", "-q", f"workspace {nombre}"])
+
+
+class SistemaWindows:
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ct, self.wt = ctypes, wintypes
+        # Coordenadas en píxeles físicos aunque Windows tenga escalado (125 %, 150 %, ...)
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+        self.u = ctypes.windll.user32
+
+    def buscar(self, titulo):
+        patron = re.compile(titulo, re.IGNORECASE)
+        encontrada = []
+        PROTO = self.ct.WINFUNCTYPE(self.wt.BOOL, self.wt.HWND, self.wt.LPARAM)
+
+        def revisar(hwnd, _):
+            if self.u.IsWindowVisible(hwnd):
+                n = self.u.GetWindowTextLengthW(hwnd)
+                buf = self.ct.create_unicode_buffer(n + 1)
+                self.u.GetWindowTextW(hwnd, buf, n + 1)
+                if patron.search(buf.value):
+                    encontrada.append(hwnd)
+                    return False
+            return True
+        self.u.EnumWindows(PROTO(revisar), 0)
+        return encontrada[0] if encontrada else None
+
+    def geometria(self, hwnd):
+        """Área cliente (sin bordes ni título) en coordenadas de pantalla."""
+        r = self.wt.RECT()
+        self.u.GetClientRect(hwnd, self.ct.byref(r))
+        p = self.wt.POINT(0, 0)
+        self.u.ClientToScreen(hwnd, self.ct.byref(p))
+        return p.x, p.y, r.right - r.left, r.bottom - r.top
+
+    def capturar(self, x, y, w, h):
+        from PIL import ImageGrab
+        return ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).convert("RGB")
+
+    def activa(self, hwnd):
+        return self.u.GetForegroundWindow() == hwnd
+
+    def enfocar(self, hwnd):
+        if self.u.IsIconic(hwnd):
+            self.u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        # Windows solo deja traer una ventana al frente tras una entrada de teclado: se pulsa Alt
+        self.u.keybd_event(0x12, 0, 0, 0)
+        self.u.keybd_event(0x12, 0, 2, 0)
+        self.u.SetForegroundWindow(hwnd)
+
+    def mover(self, x, y):
+        self.u.SetCursorPos(int(x), int(y))
+
+    def boton(self, presionar):
+        self.u.mouse_event(self.MOUSEEVENTF_LEFTDOWN if presionar else self.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+
+    def puntero(self):
+        p = self.wt.POINT()
+        self.u.GetCursorPos(self.ct.byref(p))
+        return p.x, p.y
+
+    def workspace_actual(self):
+        return None
+
+    def volver_workspace(self, nombre):
+        pass
+
+
+def crear_sistema():
+    return SistemaWindows() if ES_WINDOWS else SistemaX11()
+
+
+# --------------------------------------------------------------------------------------
+# Ventana de Ryujinx: geometría del juego y tablas píxel <-> pantalla
+# --------------------------------------------------------------------------------------
+class Ryujinx:
+    def __init__(self, titulo):
+        self.so = crear_sistema()
+        self.wid = self.so.buscar(titulo)
+        if not self.wid:
+            sys.exit(f"No encontré la ventana de Ryujinx (título que coincida con: {titulo}).")
+        self.toque_x0, self.toque_y0 = TOQUE_X0, TOQUE_Y0
+        self.lineal = None  # {"x": [c, k], "y": [c, k]} en píxeles de pantalla relativos a la ventana
+        self.geometria()
+
+    def clave(self):
+        return f"{self.ww}x{self.wh}"
+
+    def cargar_calibracion(self):
+        try:
+            datos = json.load(open(RUTA_CALIBRACION))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(datos.get(self.clave()), dict):
+            return False
+        self.lineal = datos[self.clave()]
+        self.geometria()
+        return True
+
+    def guardar_calibracion(self):
+        try:
+            datos = json.load(open(RUTA_CALIBRACION))
+        except (OSError, ValueError):
+            datos = {}
+        datos[self.clave()] = self.lineal
+        json.dump(datos, open(RUTA_CALIBRACION, "w"), indent=1)
+
+    def geometria(self):
+        self.wx, self.wy, self.ww, self.wh = self.so.geometria(self.wid)
+        ww, wh = self.ww, self.wh
+        # Igual que Ryujinx (IMouse.GetScreenPosition) con relación 16:9
+        if ww > wh * 1280 / 720:
+            self.SW, self.SH = int(wh * 1280.0) // 720, wh
+        else:
+            self.SW, self.SH = ww, (ww * 720) // 1280
+        self.SX0, self.SY0 = (ww - self.SW) >> 1, (wh - self.SH) >> 1
+
+        # Tabla píxel -> coordenada de pantalla para tocar (centro del rango que cae en ese píxel)
+        cols = {}
+        for s in range(self.SX0, self.SX0 + self.SW):
+            p = ((s - self.SX0) * 1280 // self.SW - self.toque_x0) // 2
+            cols.setdefault(p, []).append(s)
+        filas = {}
+        for s in range(self.SY0, self.SY0 + self.SH):
+            q = ((s - self.SY0) * 720 // self.SH - self.toque_y0) // 2
+            filas.setdefault(q, []).append(s)
+        if self.lineal:
+            # calibración medida: el píxel v ocupa [c + v*k, c + (v+1)*k) en pantalla
+            def grupos(c, k, n):
+                g = {}
+                for v in range(n):
+                    lo, hi = c + v * k, c + (v + 1) * k
+                    g[v] = list(range(int(np.ceil(lo)), int(np.ceil(hi))))
+                return g
+            cols = grupos(*self.lineal["x"], LIENZO_W)
+            filas = grupos(*self.lineal["y"], LIENZO_H)
+        if any(not cols.get(p) for p in range(LIENZO_W)) or any(not filas.get(q) for q in range(LIENZO_H)):
+            sys.exit("La ventana es demasiado pequeña: hay píxeles del lienzo que no se pueden tocar.")
+
+        def ordenar(g):  # primero el del centro, luego los vecinos
+            m = (len(g) - 1) / 2.0
+            return sorted(g, key=lambda s: (abs(g.index(s) - m), s))
+        self.cand_x = [[self.wx + s for s in ordenar(cols[p])] for p in range(LIENZO_W)]
+        self.cand_y = [[self.wy + s for s in ordenar(filas[q])] for q in range(LIENZO_H)]
+        if getattr(self, "ix", None) is None or len(self.ix) != LIENZO_W:
+            self.ix = np.zeros(LIENZO_W, dtype=int)
+            self.iy = np.zeros(LIENZO_H, dtype=int)
+        self.actualizar_toques()
+
+        # Tabla píxel -> punto de muestreo en la captura (relativo a la ventana)
+        self.muestra_x = np.floor(self.SX0 + (LIENZO_U0 + (np.arange(LIENZO_W) + 0.5) / 640.0) * self.SW).astype(int)
+        self.muestra_y = np.floor(self.SY0 + (LIENZO_V0 + (np.arange(LIENZO_H) + 0.5) / 360.0) * self.SH).astype(int)
+        return (self.wx, self.wy, self.ww, self.wh)
+
+    def actualizar_toques(self):
+        self.toque_x = np.array([c[self.ix[p] % len(c)] for p, c in enumerate(self.cand_x)])
+        self.toque_y = np.array([c[self.iy[q] % len(c)] for q, c in enumerate(self.cand_y)])
+
+    def juego_a_ventana(self, gx, gy):
+        return (self.SX0 + int((gx + 0.5) * self.SW / 1280), self.SY0 + int((gy + 0.5) * self.SH / 720))
+
+    def juego_a_pantalla(self, gx, gy):
+        x, y = self.juego_a_ventana(gx, gy)
+        return self.wx + x, self.wy + y
+
+    def zona_neutra(self):
+        """Punto de la ventana sin botones ni lienzo, para dejar el puntero al capturar."""
+        return self.juego_a_pantalla(120.0, 400.0)
+
+    def capturar(self):
+        img = self.so.capturar(self.wx, self.wy, self.ww, self.wh)
+        return np.asarray(img).astype(np.int16)
+
+    def activa(self):
+        return self.so.activa(self.wid)
+
+    def mover(self, x, y):
+        self.so.mover(x, y)
+
+    def boton(self, presionar):
+        self.so.boton(presionar)
+
+    def puntero(self):
+        return self.so.puntero()
+
+
+def enfocar(ryu):
+    ryu.so.enfocar(ryu.wid)
+    time.sleep(0.6)
+
+
+# --------------------------------------------------------------------------------------
+# Lectura del estado del juego
+# --------------------------------------------------------------------------------------
+def leer_lienzo(ryu, img):
+    """Índices de la paleta por píxel; -1 donde no se reconoce (cursor del juego u otra cosa)."""
+    px = img[ryu.muestra_y[:, None], ryu.muestra_x[None, :]]
+    dif = np.abs(px[:, :, None, :] - RGB[None, None, :, :]).max(-1)
+    mejor = dif.argmin(-1)
+    idx = np.where(dif.min(-1) <= TOLERANCIA_COLOR, mejor, -1)
+    m = idx < 0
+    d = m.copy()  # dilatar 1 px: los bordes del cursor pueden mezclarse con colores válidos
+    d[1:, :] |= m[:-1, :]; d[:-1, :] |= m[1:, :]
+    d[:, 1:] |= m[:, :-1]; d[:, :-1] |= m[:, 1:]
+    d[1:, 1:] |= m[:-1, :-1]; d[:-1, :-1] |= m[1:, 1:]
+    d[1:, :-1] |= m[:-1, 1:]; d[:-1, 1:] |= m[1:, :-1]
+    idx[d] = -1
+    return idx
+
+
+def fraccion_circulo(ryu, img, k):
+    gx, gy = PALETA[k][2]
+    cx, cy = ryu.juego_a_ventana(gx, gy)
+    r = int(RADIO_CIRCULO * ryu.SW / 1280)
+    zona = img[cy - r:cy + r + 1, cx - r:cx + r + 1]
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    disco = xx ** 2 + yy ** 2 <= r * r
+    ok = np.abs(zona - RGB[k]).max(-1) <= 12
+    return float(ok[disco].mean())
+
+
+def color_seleccionado(ryu, img):
+    """Índice del color seleccionado (el círculo con el icono del lápiz), o None si no es claro."""
+    fr = np.array([fraccion_circulo(ryu, img, k) for k in range(len(PALETA))])
+    orden = np.argsort(fr)
+    if fr[orden[0]] < 0.9 and fr[orden[1]] >= 0.95:
+        return int(orden[0])
+    return None
+
+
+def fondo_boton(ryu, img, boton):
+    x, y = ryu.juego_a_ventana(boton[0] + MUESTRA_FONDO_BOTON[0], boton[1] + MUESTRA_FONDO_BOTON[1])
+    return img[y - 1:y + 2, x - 1:x + 2].reshape(-1, 3).mean(0)
+
+
+def herramienta(ryu, img):
+    """'lapiz' si el lápiz fino está activo, 'borrador' si el borrador fino lo está, si no None."""
+    oscuro = lambda c: c.sum() < 350
+    claro = lambda c: c.min() > 230
+    l, b = fondo_boton(ryu, img, BOTON_LAPIZ_1), fondo_boton(ryu, img, BOTON_BORRADOR_1)
+    if oscuro(l) and claro(b):
+        return "lapiz"
+    if oscuro(b) and claro(l):
+        return "borrador"
+    return None
+
+
+def verificar_pantalla(ryu, img):
+    """Confirma que se ve la pantalla de dibujo antes de tocar nada."""
+    fr = [fraccion_circulo(ryu, img, k) for k in range(len(PALETA))]
+    reconocidos = sum(f >= 0.95 for f in fr)
+    return reconocidos >= len(PALETA) - 1, fr
+
+
+# --------------------------------------------------------------------------------------
+# Dibujo
+# --------------------------------------------------------------------------------------
+class Mano:
+    def __init__(self, ryu, pausa):
+        self.ryu = ryu
+        self.t_mover, self.t_presion, self.t_arrastre, self.t_soltar = pausa
+        self.ultima = None
+        self.presionado = False
+        self.trazos = 0
+        self.geom = (ryu.wx, ryu.wy, ryu.ww, ryu.wh)
+
+    def _control(self):
+        if self.ultima is not None:
+            x, y = self.ryu.puntero()
+            if abs(x - self.ultima[0]) > 1 or abs(y - self.ultima[1]) > 1:
+                raise Interrumpido("Detecté movimiento del mouse. Me detuve para no dibujar donde no es.")
+
+    def _seguridad(self):
+        if not self.ryu.activa():
+            raise Interrumpido("La ventana de Ryujinx dejó de estar activa.")
+        if self.ryu.geometria() != self.geom:
+            raise Interrumpido("La ventana de Ryujinx cambió de posición o tamaño.")
+
+    def mover(self, x, y):
+        self._control()
+        self.ryu.mover(x, y)
+        self.ultima = (x, y)
+
+    def soltar(self):
+        if self.presionado:
+            self.ryu.boton(False)
+            self.presionado = False
+
+    def tocar(self, x, y):
+        self.mover(x, y); time.sleep(self.t_mover)
+        self.ryu.boton(True); self.presionado = True
+        time.sleep(self.t_presion)
+        self.soltar(); time.sleep(self.t_soltar)
+
+    def trazo(self, q, p0, p1):
+        """Tramo horizontal p0..p1 en la fila q. Los toques sueltos son exactos; en un arrastre el
+        juego a veces no pinta el último píxel, así que el extremo final se remata con un toque."""
+        if self.trazos % 40 == 0:
+            self._seguridad()
+        y = self.ryu.toque_y[q]
+        if p1 - p0 <= 1:
+            for p in range(p0, p1 + 1):
+                self.tocar(self.ryu.toque_x[p], y)
+        else:
+            self.mover(self.ryu.toque_x[p0], y); time.sleep(self.t_mover)
+            self.ryu.boton(True); self.presionado = True
+            time.sleep(self.t_presion)
+            self.mover(self.ryu.toque_x[p1], y); time.sleep(self.t_arrastre)
+            self.soltar(); time.sleep(self.t_soltar)
+            self.tocar(self.ryu.toque_x[p1], y)
+        self.trazos += 1
+
+    def apartar(self):
+        self.mover(*self.ryu.zona_neutra())
+        time.sleep(0.25)
+
+
+def capturar_limpio(mano):
+    mano.apartar()
+    return mano.ryu.capturar()
+
+
+def seleccionar(mano, modo, color=None, intentos=3):
+    """modo 'lapiz' (con color) o 'borrador'. Verifica con captura."""
+    ryu = mano.ryu
+    for _ in range(intentos):
+        img = capturar_limpio(mano)
+        ok_h = herramienta(ryu, img) == modo
+        ok_c = modo == "borrador" or color_seleccionado(ryu, img) == color
+        if ok_h and ok_c:
+            return
+        if not ok_h:
+            mano.tocar(*ryu.juego_a_pantalla(*(BOTON_LAPIZ_1 if modo == "lapiz" else BOTON_BORRADOR_1)))
+            time.sleep(0.2)
+        if modo == "lapiz":
+            img = capturar_limpio(mano)
+            if color_seleccionado(ryu, img) != color:
+                mano.tocar(*ryu.juego_a_pantalla(*PALETA[color][2]))
+                time.sleep(0.2)
+    img = capturar_limpio(mano)
+    if herramienta(ryu, img) == modo and (modo == "borrador" or color_seleccionado(ryu, img) == color):
+        return
+    raise Interrumpido(f"No pude seleccionar {modo}{' ' + NOMBRES[color] if color is not None else ''}.")
+
+
+def segmentos(objetivo, actual, valor):
+    """Tramos horizontales máximos donde objetivo == valor y al menos un píxel no coincide."""
+    out = []
+    for q in range(LIENZO_H):
+        fila_o, fila_a = objetivo[q], actual[q]
+        p = 0
+        while p < LIENZO_W:
+            if fila_o[p] != valor:
+                p += 1
+                continue
+            p0 = p
+            while p < LIENZO_W and fila_o[p] == valor:
+                p += 1
+            if np.any(fila_a[p0:p] != valor):
+                out.append((q, p0, p - 1))
+    return out
+
+
+def plan(objetivo, actual, pintar_blanco):
+    tareas = []
+    if not pintar_blanco:
+        s = segmentos(objetivo, actual, BLANCO)
+        if s:
+            tareas.append(("borrador", None, s))
+    for k in range(len(PALETA)):
+        if k == BLANCO and not pintar_blanco:
+            continue
+        s = segmentos(objetivo, actual, k)
+        if s:
+            tareas.append(("lapiz", k, s))
+    return tareas
+
+
+def mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
+    """Toca un píxel ya correcto, lejos del cursor del juego, para que el cursor deje de tapar.
+    Pintar un píxel con el color que ya tiene (o borrar uno ya blanco) no cambia el dibujo."""
+    ys, xs = np.nonzero(desconocidos)
+    y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+    correcto = (actual == objetivo)
+    qq, pp = np.mgrid[0:LIENZO_H, 0:LIENZO_W]
+    dist = np.maximum(np.maximum(y0 - qq, qq - y1), np.maximum(x0 - pp, pp - x1))
+    cand = correcto & (dist >= 15)
+    if not cand.any():
+        return False
+    # preferir píxeles blancos (borrador) si no se pinta el blanco, y cercanos al centro
+    pref = cand & (objetivo == BLANCO) if not pintar_blanco else cand
+    if pref.any():
+        cand = pref
+    cq, cp = np.nonzero(cand)
+    i = int(np.argmin((cq - 90) ** 2 + (cp - 160) ** 2))
+    q, p = int(cq[i]), int(cp[i])
+    k = int(objetivo[q, p])
+    if k == BLANCO and not pintar_blanco:
+        seleccionar(mano, "borrador")
+    else:
+        seleccionar(mano, "lapiz", k)
+    mano.tocar(mano.ryu.toque_x[p], mano.ryu.toque_y[q])
+    return True
+
+
+def leer_estado(mano, objetivo, pintar_blanco):
+    """Lee el lienzo; si el cursor del juego tapa algo, lo aparta y completa la lectura."""
+    img = capturar_limpio(mano)
+    actual = leer_lienzo(mano.ryu, img)
+    desconocidos = actual < 0
+    if desconocidos.any() and mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
+        img2 = capturar_limpio(mano)
+        actual2 = leer_lienzo(mano.ryu, img2)
+        combinado = np.where(actual2 >= 0, actual2, actual)
+        return combinado, img2
+    return actual, img
+
+
+def _zona_blanca(actual, alto, ancho, cerca):
+    """Esquina (q, p) del bloque blanco alto x ancho más cercano a 'cerca', o None."""
+    b = np.pad((actual == BLANCO).astype(np.int32), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    suma = b[alto:, ancho:] - b[:-alto, ancho:] - b[alto:, :-ancho] + b[:-alto, :-ancho]
+    qs, ps = np.nonzero(suma == alto * ancho)
+    if len(qs) == 0:
+        return None
+    i = int(np.argmin((qs - cerca[0]) ** 2 + (ps - cerca[1]) ** 2))
+    return int(qs[i]), int(ps[i])
+
+
+def calibrar(mano):
+    """Dibuja puntos en píxeles de pantalla consecutivos (en zonas blancas de los extremos del
+    lienzo), mide en qué píxel cae cada uno y ajusta la relación toque -> píxel."""
+    ryu = mano.ryu
+    N = 12
+    actual, _ = leer_estado(mano, np.full((LIENZO_H, LIENZO_W), BLANCO), False)
+    seleccionar(mano, "lapiz", NOMBRES.index("negro"))
+    pendientes = []  # (eje, s_rel, fila/columna fija de búsqueda, zona)
+    zonas = (("x", (150, 8)), ("x", (150, 160)), ("x", (150, 302)),
+             ("y", (2, 140)), ("y", (90, 270)), ("y", (174, 140)))
+    for eje, cerca in zonas:
+        alto, ancho = (3 * N + 2, 10) if eje == "x" else (10, 3 * N + 2)
+        z = _zona_blanca(actual, alto, ancho, cerca)
+        if z is None:
+            raise Interrumpido("No encontré zonas blancas para calibrar. Limpia el lienzo (--limpiar).")
+        q0, p0 = z
+        for k in range(N):
+            if eje == "x":
+                s = int(ryu.toque_x[p0 + 3]) - ryu.wx + k - N // 2 + 3
+                q = q0 + 1 + 3 * k
+                mano.tocar(ryu.wx + s, ryu.toque_y[q])
+                pendientes.append(("x", s, q, z))
+            else:
+                s = int(ryu.toque_y[q0 + 3]) - ryu.wy + k - N // 2 + 3
+                p = p0 + 1 + 3 * k
+                mano.tocar(ryu.toque_x[p], ryu.wy + s)
+                pendientes.append(("y", s, p, z))
+    img = capturar_limpio(mano)
+    leido = leer_lienzo(ryu, img)
+    negro = NOMBRES.index("negro")
+    obs = {"x": [], "y": []}
+    for eje, s, fijo, (q0, p0) in pendientes:
+        if eje == "x":
+            zona = leido[fijo - 1:fijo + 2, p0:p0 + 10]
+            hits = [p0 + j for j in range(zona.shape[1]) if (zona[:, j] == negro).any()]
+        else:
+            zona = leido[q0:q0 + 10, fijo - 1:fijo + 2]
+            hits = [q0 + i for i in range(zona.shape[0]) if (zona[i, :] == negro).any()]
+        if len(hits) == 1:
+            obs[eje].append((s, hits[0]))
+    res = {}
+    for eje in ("x", "y"):
+        if len(obs[eje]) < 3 * N - 2:
+            raise Interrumpido(f"Calibración incompleta en {eje}: solo leí {len(obs[eje])} de {3 * N} puntos.")
+        # bordes: donde el píxel cambia de v a v+1 entre dos posiciones de pantalla consecutivas
+        o = sorted(obs[eje])
+        bordes = [(b[1], a[0] + 0.5) for a, b in zip(o, o[1:]) if b[0] == a[0] + 1 and b[1] == a[1] + 1]
+        if len(bordes) < 6:
+            raise Interrumpido(f"Muy pocos bordes medidos en {eje}: {o}")
+        v = np.array([b[0] for b in bordes], dtype=np.float64)
+        s = np.array([b[1] for b in bordes], dtype=np.float64)
+        k, c = np.polyfit(v, s, 1)  # inicio del píxel v = c + k*v
+        err = np.abs(s - (c + k * v)).max()
+        res[eje] = [float(c), float(k)]
+        print(f"  calibración {eje}: inicio {c:.3f}, escala {k:.5f} px/píxel, "
+              f"desvío máx {err:.2f} px ({len(bordes)} bordes)", flush=True)
+    ryu.lineal = res
+    ryu.geometria()
+    ryu.guardar_calibracion()
+
+
+def aprender(ryu, objetivo, actual, intentados):
+    """Si un trazo quedó mal, la próxima vez usa otro punto de pantalla para esa fila o extremo."""
+    if not hasattr(ryu, "fallos_fila"):
+        ryu.fallos_fila, ryu.fallos_col = {}, {}
+    filas, cols = set(), set()
+    for q, p0, p1 in intentados:
+        tramo_a, tramo_o = actual[q, p0:p1 + 1], objetivo[q, p0:p1 + 1]
+        conocido = tramo_a >= 0
+        mal = (tramo_a != tramo_o) & conocido
+        if not mal.any():
+            continue
+        interior = mal[1:-1][conocido[1:-1]] if len(mal) > 2 else np.array([])
+        if len(interior) >= 3 and interior.mean() > 0.5:
+            filas.add(q)          # el tramo entero cayó en otra fila
+        elif len(mal) == 1:
+            pass                  # un toque suelto: no se sabe si fue fila o columna; se reintenta igual
+        else:
+            if mal[0]:
+                cols.add(p0)
+            if mal[-1]:
+                cols.add(p1)
+    cambios_f, cambios_c = 0, 0
+    for q in list(ryu.fallos_fila):
+        if q not in filas:
+            del ryu.fallos_fila[q]
+    for p in list(ryu.fallos_col):
+        if p not in cols:
+            del ryu.fallos_col[p]
+    for q in filas:  # solo se cambia el punto si falla en dos rondas seguidas
+        ryu.fallos_fila[q] = ryu.fallos_fila.get(q, 0) + 1
+        if ryu.fallos_fila[q] >= 2:
+            ryu.iy[q] += 1; ryu.fallos_fila[q] = 0; cambios_f += 1
+    for p in cols:
+        ryu.fallos_col[p] = ryu.fallos_col.get(p, 0) + 1
+        if ryu.fallos_col[p] >= 2:
+            ryu.ix[p] += 1; ryu.fallos_col[p] = 0; cambios_c += 1
+    ryu.actualizar_toques()
+    return cambios_f, cambios_c
+
+
+def dibujar(mano, objetivo, args):
+    t0 = time.time()
+    intentados = []
+    for ronda in range(1, args.rondas + 1):
+        actual, img = leer_estado(mano, objetivo, args.pintar_blanco)
+        dif = (actual != objetivo)
+        print(f"[ronda {ronda}] píxeles por corregir: {int(dif.sum())} "
+              f"(sin leer: {int((actual < 0).sum())})", flush=True)
+        if not dif.any():
+            return True, actual
+        if intentados:
+            nf, nc = aprender(mano.ryu, objetivo, actual, intentados)
+            if nf or nc:
+                print(f"  ajusto el punto de toque en {nf} filas y {nc} columnas", flush=True)
+        tareas = plan(objetivo, actual, args.pintar_blanco)
+        intentados = [seg for _, _, segs in tareas for seg in segs]
+        total = sum(len(s) for _, _, s in tareas)
+        hechos = 0
+        for modo, color, segs in tareas:
+            seleccionar(mano, modo, color)
+            etiqueta = "borrador" if modo == "borrador" else NOMBRES[color]
+            print(f"  {etiqueta}: {len(segs)} trazos", flush=True)
+            for q, p0, p1 in segs:
+                mano.trazo(q, p0, p1)
+                hechos += 1
+                if hechos % 200 == 0:
+                    print(f"    {hechos}/{total} trazos ({time.time() - t0:.0f} s)", flush=True)
+    actual, img = leer_estado(mano, objetivo, args.pintar_blanco)
+    return not (actual != objetivo).any(), actual
+
+
+# --------------------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description="Dibuja una imagen en el lienzo de comentarios de SMM2 (Ryujinx).")
+    ap.add_argument("imagen", nargs="?", help="imagen a dibujar (PNG, JPG, ...)")
+    ap.add_argument("--limpiar", action="store_true", help="borra todo el lienzo (no requiere imagen)")
+    ap.add_argument("--ancho", type=int, help="ancho máximo en píxeles del lienzo (por defecto 320)")
+    ap.add_argument("--alto", type=int, help="alto máximo en píxeles del lienzo (por defecto 180)")
+    ap.add_argument("--x", type=int, help="columna de la esquina superior izquierda (por defecto centrada)")
+    ap.add_argument("--y", type=int, help="fila de la esquina superior izquierda (por defecto centrada)")
+    ap.add_argument("--ajuste", choices=["contener", "cubrir", "estirar"], default="contener",
+                    help="cómo encajar la imagen en el área (por defecto: contener)")
+    ap.add_argument("--fondo", choices=NOMBRES, default="blanco",
+                    help="color para el área sin imagen y la transparencia (por defecto: blanco)")
+    ap.add_argument("--colores", help="lista de colores permitidos separados por coma (por defecto todos)")
+    ap.add_argument("--mapa", help="tonos extra que deben ir a un color, p. ej. "
+                                   "\"250,200,170=crema;0,120,200=cian\"")
+    ap.add_argument("--tramado", action="store_true", help="tramado Floyd-Steinberg (más trazos)")
+    ap.add_argument("--sin-limpiar-bordes", action="store_true",
+                    help="no corregir los píxeles de mezcla en los bordes (antialiasing)")
+    ap.add_argument("--pixelado", action="store_true", help="escalar con vecino más cercano (pixel art)")
+    ap.add_argument("--pintar-blanco", action="store_true",
+                    help="pinta el blanco con el lápiz en vez de dejar el lienzo sin pintar")
+    ap.add_argument("--vista-previa", help="guarda la conversión en este PNG")
+    ap.add_argument("--no-dibujar", action="store_true", help="solo convierte (útil con --vista-previa)")
+    ap.add_argument("--solo-verificar", action="store_true", help="compara el lienzo con la imagen sin dibujar")
+    ap.add_argument("--diagnostico", action="store_true", help="muestra lo que el script ve en pantalla")
+    ap.add_argument("--calibrar", action="store_true",
+                    help="fuerza la calibración (se hace sola la primera vez para cada tamaño de ventana)")
+    ap.add_argument("--rondas", type=int, default=6, help="rondas de dibujo y corrección (por defecto 6)")
+    ap.add_argument("--lento", type=float, default=1.0, help="multiplica las pausas (p. ej. 1.5 si se salta trazos)")
+    ap.add_argument("--volver", action="store_true", help="regresa al workspace anterior al terminar")
+    ap.add_argument("--si", action="store_true", help="no pedir confirmación antes de dibujar")
+    ap.add_argument("--titulo", default="Ryujinx.*MARIO MAKER 2", help="regex del título de la ventana")
+    args = ap.parse_args()
+
+    if not args.diagnostico and not args.limpiar and not args.imagen and not args.calibrar:
+        ap.error("falta la imagen (o usa --limpiar)")
+
+    objetivo = None
+    if not args.diagnostico and (args.imagen or args.limpiar):
+        objetivo = preparar_objetivo(args)
+        usados = {NOMBRES[k]: int((objetivo == k).sum()) for k in np.unique(objetivo)}
+        print("Colores (píxeles):", ", ".join(f"{k} {v}" for k, v in sorted(usados.items(), key=lambda t: -t[1])))
+        if args.vista_previa:
+            guardar_png(objetivo, args.vista_previa)
+            print("Vista previa:", args.vista_previa)
+        if args.no_dibujar:
+            return 0
+
+    ryu = Ryujinx(args.titulo)
+    ws_previo = ryu.so.workspace_actual()
+    enfocar(ryu)
+    ryu.geometria()
+    pausa = tuple(t * args.lento for t in (0.04, 0.07, 0.07, 0.04))
+    mano = Mano(ryu, pausa)
+    try:
+        img = capturar_limpio(mano)
+        ok, fr = verificar_pantalla(ryu, img)
+        if args.diagnostico:
+            print(f"ventana {ryu.wx},{ryu.wy} {ryu.ww}x{ryu.wh}  render x0={ryu.SX0} y0={ryu.SY0} {ryu.SW}x{ryu.SH}")
+            print("círculos de la paleta (fracción reconocida):")
+            for k, f in enumerate(fr):
+                print(f"  {NOMBRES[k]:13s} {f:.2f}")
+            print("color seleccionado:", NOMBRES[color_seleccionado(ryu, img)] if color_seleccionado(ryu, img) is not None else "?")
+            print("herramienta:", herramienta(ryu, img),
+                  "| fondo lápiz1", fondo_boton(ryu, img, BOTON_LAPIZ_1).round(),
+                  "| fondo borrador1", fondo_boton(ryu, img, BOTON_BORRADOR_1).round())
+            actual = leer_lienzo(ryu, img)
+            print("lienzo: píxeles no blancos", int(((actual != BLANCO) & (actual >= 0)).sum()),
+                  "| sin reconocer", int((actual < 0).sum()))
+            print("pantalla de dibujo reconocida:", ok)
+            return 0
+        if not ok:
+            raise Interrumpido("No reconozco la pantalla de dibujo (la paleta no está donde espero).")
+
+        if args.calibrar or not ryu.cargar_calibracion():
+            print("Calibrando toque -> píxel para", ryu.clave(), flush=True)
+            calibrar(mano)
+            if args.calibrar and not args.imagen and not args.limpiar:
+                return 0
+            img = capturar_limpio(mano)
+
+        if args.solo_verificar:
+            actual, img = leer_estado(mano, objetivo, args.pintar_blanco)
+            dif = (actual != objetivo)
+            print(f"Píxeles distintos: {int(dif.sum())} | sin leer: {int((actual < 0).sum())}")
+            guardar_png(actual, "lienzo_leido.png")
+            return 0 if not dif.any() else 1
+
+        actual = leer_lienzo(ryu, img)
+        tareas = plan(objetivo, actual, args.pintar_blanco)
+        n = sum(len(s) for _, _, s in tareas)
+        print(f"Trazos estimados: {n} (~{n * sum(pausa) / 60:.1f} min)")
+        if not args.si:
+            ryu.so.volver_workspace(ws_previo)
+            input("Enter para empezar (no muevas el mouse mientras dibuja), Ctrl+C para cancelar: ")
+            enfocar(ryu)
+            mano.ultima = None
+        listo, actual = dibujar(mano, objetivo, args)
+        mano.apartar()
+        guardar_png(actual, "lienzo_leido.png")
+        dif = int((actual != objetivo).sum())
+        if listo:
+            print(f"Listo: el lienzo coincide píxel por píxel con la imagen ({mano.trazos} trazos).")
+        else:
+            print(f"Terminé con {dif} píxeles distintos. Revisa lienzo_leido.png o vuelve a ejecutar con --lento 1.5.")
+        return 0 if listo else 1
+    except Interrumpido as e:
+        print("Detenido:", e)
+        return 2
+    except KeyboardInterrupt:
+        print("Cancelado.")
+        return 130
+    finally:
+        mano.soltar()
+        if args.volver:
+            ryu.so.volver_workspace(ws_previo)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
