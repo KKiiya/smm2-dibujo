@@ -80,6 +80,8 @@ BOTON_LAPIZ_1 = (646.2, 66.0)      # lápiz más fino
 BOTON_BORRADOR_1 = (974.4, 66.0)   # borrador más fino
 MUESTRA_FONDO_BOTON = (-19.0, 19.0)  # desplazamiento dentro del botón para leer su fondo
 
+# Pausas (s): tras mover, con el botón presionado, tras arrastrar, tras soltar
+PAUSAS_BASE = (0.015, 0.025, 0.025, 0.015)  # medido: ~3x más rápido que (0.04, 0.07, 0.07, 0.04)
 TOLERANCIA_COLOR = 20  # diferencia máxima por canal para reconocer un color de la paleta
 RUTA_CALIBRACION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibracion.json")
 
@@ -444,6 +446,12 @@ class Ryujinx:
             return False
         self.lineal = datos[self.clave()]
         self.geometria()
+        aj = self.lineal.get("ajustes", {})
+        for p, v in aj.get("x", {}).items():
+            self.ix[int(p)] = v
+        for q, v in aj.get("y", {}).items():
+            self.iy[int(q)] = v
+        self.actualizar_toques()
         return True
 
     def guardar_calibracion(self):
@@ -451,6 +459,10 @@ class Ryujinx:
             datos = json.load(open(RUTA_CALIBRACION))
         except (OSError, ValueError):
             datos = {}
+        self.lineal["ajustes"] = {
+            "x": {str(p): int(v) for p, v in enumerate(self.ix) if v},
+            "y": {str(q): int(v) for q, v in enumerate(self.iy) if v},
+        }
         datos[self.clave()] = self.lineal
         json.dump(datos, open(RUTA_CALIBRACION, "w"), indent=1)
 
@@ -486,11 +498,9 @@ class Ryujinx:
         if any(not cols.get(p) for p in range(LIENZO_W)) or any(not filas.get(q) for q in range(LIENZO_H)):
             sys.exit("La ventana es demasiado pequeña: hay píxeles del lienzo que no se pueden tocar.")
 
-        def ordenar(g):  # primero el del centro, luego los vecinos
-            m = (len(g) - 1) / 2.0
-            return sorted(g, key=lambda s: (abs(g.index(s) - m), s))
-        self.cand_x = [[self.wx + s for s in ordenar(cols[p])] for p in range(LIENZO_W)]
-        self.cand_y = [[self.wy + s for s in ordenar(filas[q])] for q in range(LIENZO_H)]
+        # candidatos ordenados por posición; ix/iy = desplazamiento desde el del centro
+        self.cand_x = [[self.wx + s for s in sorted(cols[p])] for p in range(LIENZO_W)]
+        self.cand_y = [[self.wy + s for s in sorted(filas[q])] for q in range(LIENZO_H)]
         if getattr(self, "ix", None) is None or len(self.ix) != LIENZO_W:
             self.ix = np.zeros(LIENZO_W, dtype=int)
             self.iy = np.zeros(LIENZO_H, dtype=int)
@@ -501,9 +511,14 @@ class Ryujinx:
         self.muestra_y = np.floor(self.SY0 + (LIENZO_V0 + (np.arange(LIENZO_H) + 0.5) / 360.0) * self.SH).astype(int)
         return (self.wx, self.wy, self.ww, self.wh)
 
+    @staticmethod
+    def _elegir(c, d):
+        base = (len(c) - 1) // 2
+        return c[min(max(base + int(d), 0), len(c) - 1)]
+
     def actualizar_toques(self):
-        self.toque_x = np.array([c[self.ix[p] % len(c)] for p, c in enumerate(self.cand_x)])
-        self.toque_y = np.array([c[self.iy[q] % len(c)] for q, c in enumerate(self.cand_y)])
+        self.toque_x = np.array([self._elegir(c, self.ix[p]) for p, c in enumerate(self.cand_x)])
+        self.toque_y = np.array([self._elegir(c, self.iy[q]) for q, c in enumerate(self.cand_y)])
 
     def juego_a_ventana(self, gx, gy):
         return (self.SX0 + int((gx + 0.5) * self.SW / 1280), self.SY0 + int((gy + 0.5) * self.SH / 720))
@@ -611,6 +626,7 @@ class Mano:
         self.ultima = None
         self.presionado = False
         self.trazos = 0
+        self.factor = 1.0
         self.geom = (ryu.wx, ryu.wy, ryu.ww, ryu.wh)
 
     def _control(self):
@@ -641,9 +657,10 @@ class Mano:
         time.sleep(self.t_presion)
         self.soltar(); time.sleep(self.t_soltar)
 
-    def trazo(self, q, p0, p1):
+    def trazo(self, q, p0, p1, rematar=True):
         """Tramo horizontal p0..p1 en la fila q. Los toques sueltos son exactos; en un arrastre el
-        juego a veces no pinta el último píxel, así que el extremo final se remata con un toque."""
+        juego a veces no pinta el último píxel. Con rematar=True el extremo final se asegura con
+        un toque (se usa en las rondas de corrección; en la primera ronda se omite por velocidad)."""
         if self.trazos % 40 == 0:
             self._seguridad()
         y = self.ryu.toque_y[q]
@@ -656,12 +673,17 @@ class Mano:
             time.sleep(self.t_presion)
             self.mover(self.ryu.toque_x[p1], y); time.sleep(self.t_arrastre)
             self.soltar(); time.sleep(self.t_soltar)
-            self.tocar(self.ryu.toque_x[p1], y)
+            if rematar:
+                self.tocar(self.ryu.toque_x[p1], y)
         self.trazos += 1
+
+    def escalar_pausas(self, factor):
+        self.t_mover, self.t_presion, self.t_arrastre, self.t_soltar = (
+            t * factor for t in (self.t_mover, self.t_presion, self.t_arrastre, self.t_soltar))
 
     def apartar(self):
         self.mover(*self.ryu.zona_neutra())
-        time.sleep(0.25)
+        time.sleep(0.15)
 
 
 def capturar_limpio(mano):
@@ -710,16 +732,49 @@ def segmentos(objetivo, actual, valor):
     return out
 
 
-def plan(objetivo, actual, pintar_blanco):
+def _segmentos_capas(propio, falta, pasable):
+    """Tramos que empiezan y terminan en píxeles de este color, pueden cruzar píxeles 'pasables'
+    (de un color que se pinta después en esta misma ronda) y contienen algo por pintar."""
+    out = []
+    for q in range(LIENZO_H):
+        pr, fa, pa = propio[q], falta[q], pasable[q]
+        p = 0
+        while p < LIENZO_W:
+            if not pr[p]:
+                p += 1
+                continue
+            a = ult = p
+            hay_falta = False
+            while p < LIENZO_W and (pr[p] or pa[p]):
+                if pr[p]:
+                    ult = p
+                    hay_falta |= bool(fa[p])
+                p += 1
+            if hay_falta:
+                out.append((q, a, ult))
+            p = ult + 1
+    return out
+
+
+def plan(objetivo, actual, pintar_blanco, capas=True):
+    """Borrador primero (tramos exactos). Luego los colores de mayor a menor área: un tramo puede
+    pasar por encima de píxeles que todavía faltan y que se pintan después con otro color, así una
+    zona grande sale en un solo trazo aunque tenga detalles encima. Nunca cruza píxeles ya correctos."""
     tareas = []
     if not pintar_blanco:
         s = segmentos(objetivo, actual, BLANCO)
         if s:
             tareas.append(("borrador", None, s))
-    for k in range(len(PALETA)):
-        if k == BLANCO and not pintar_blanco:
-            continue
-        s = segmentos(objetivo, actual, k)
+    pendiente = actual != objetivo
+    colores = [k for k in range(len(PALETA)) if (k != BLANCO or pintar_blanco)
+               and ((objetivo == k) & pendiente).any()]
+    orden = sorted(colores, key=lambda k: -int((objetivo == k).sum()))
+    for i, k in enumerate(orden):
+        if capas:
+            pasable = np.isin(objetivo, orden[i + 1:]) & pendiente
+        else:
+            pasable = np.zeros_like(pendiente)
+        s = _segmentos_capas(objetivo == k, pendiente, pasable)
         if s:
             tareas.append(("lapiz", k, s))
     return tareas
@@ -838,43 +893,61 @@ def calibrar(mano):
 
 
 def aprender(ryu, objetivo, actual, intentados):
-    """Si un trazo quedó mal, la próxima vez usa otro punto de pantalla para esa fila o extremo."""
-    if not hasattr(ryu, "fallos_fila"):
-        ryu.fallos_fila, ryu.fallos_col = {}, {}
-    filas, cols = set(), set()
-    for q, p0, p1 in intentados:
-        tramo_a, tramo_o = actual[q, p0:p1 + 1], objetivo[q, p0:p1 + 1]
-        conocido = tramo_a >= 0
-        mal = (tramo_a != tramo_o) & conocido
-        if not mal.any():
+    """Ajusta el punto de toque de filas y columnas según lo que quedó mal en la ronda anterior.
+    intentados: (fila, p0, p1, valor) con valor = color pintado (BLANCO para el borrador).
+
+    1. Culpable en una fila vecina: si en (q, p) aparece el color c sin corresponder y la fila
+       q±1 tenía un trazo de c que cubría p, ese trazo cayó corrido: se mueve hacia el otro lado.
+    2. Un tramo que falta casi entero y sin pista de dónde cayó: se prueba otro punto.
+    3. Extremo que falla dos rondas seguidas: se prueba otro punto para esa columna."""
+    if not hasattr(ryu, "fallos_col"):
+        ryu.fallos_col = {}
+    conocido = actual >= 0
+    mal = conocido & (actual != objetivo)
+    cubre = {}
+    for q, p0, p1, v in intentados:
+        cubre.setdefault((q, v), []).append((p0, p1))
+    # Un trazo corrido deja casi todo su largo en la fila vecina; un trazo unido por error al
+    # siguiente (diagonal) deja solo unos pocos píxeles por fila y no debe mover la fila.
+    mover_y = {}
+    for (q2, c), tramos in cubre.items():
+        for a, b in tramos:
+            largo = b - a + 1
+            if largo < 3:
+                continue
+            for q in (q2 - 1, q2 + 1):
+                if not 0 <= q < LIENZO_H:
+                    continue
+                n = int((mal[q, a:b + 1] & (actual[q, a:b + 1] == c)).sum())
+                if n >= max(3, 0.6 * largo):
+                    mover_y[q2] = -1 if q > q2 else 1   # cayó más abajo -> subir; arriba -> bajar
+    cols = set()
+    for q, p0, p1, v in intentados:
+        tramo_mal = mal[q, p0:p1 + 1]
+        if not tramo_mal.any():
             continue
-        interior = mal[1:-1][conocido[1:-1]] if len(mal) > 2 else np.array([])
+        con = conocido[q, p0:p1 + 1]
+        interior = tramo_mal[1:-1][con[1:-1]] if p1 - p0 >= 2 else np.array([])
         if len(interior) >= 3 and interior.mean() > 0.5:
-            filas.add(q)          # el tramo entero cayó en otra fila
-        elif len(mal) == 1:
-            pass                  # un toque suelto: no se sabe si fue fila o columna; se reintenta igual
-        else:
-            if mal[0]:
+            mover_y.setdefault(q, 0)          # dirección desconocida
+        elif p1 > p0:
+            if tramo_mal[0]:
                 cols.add(p0)
-            if mal[-1]:
+            if tramo_mal[-1]:
                 cols.add(p1)
-    cambios_f, cambios_c = 0, 0
-    for q in list(ryu.fallos_fila):
-        if q not in filas:
-            del ryu.fallos_fila[q]
+    ciclo = {0: -1, -1: 1, 1: 0}
+    for q, d in mover_y.items():
+        ryu.iy[q] = ciclo.get(int(ryu.iy[q]), 0) if d == 0 else int(np.clip(ryu.iy[q] + d, -1, 1))
+    cambios_c = 0
     for p in list(ryu.fallos_col):
         if p not in cols:
             del ryu.fallos_col[p]
-    for q in filas:  # solo se cambia el punto si falla en dos rondas seguidas
-        ryu.fallos_fila[q] = ryu.fallos_fila.get(q, 0) + 1
-        if ryu.fallos_fila[q] >= 2:
-            ryu.iy[q] += 1; ryu.fallos_fila[q] = 0; cambios_f += 1
     for p in cols:
         ryu.fallos_col[p] = ryu.fallos_col.get(p, 0) + 1
         if ryu.fallos_col[p] >= 2:
-            ryu.ix[p] += 1; ryu.fallos_col[p] = 0; cambios_c += 1
+            ryu.ix[p] = ciclo.get(int(ryu.ix[p]), 0); ryu.fallos_col[p] = 0; cambios_c += 1
     ryu.actualizar_toques()
-    return cambios_f, cambios_c
+    return len(mover_y), cambios_c
 
 
 def dibujar(mano, objetivo, args):
@@ -891,8 +964,17 @@ def dibujar(mano, objetivo, args):
             nf, nc = aprender(mano.ryu, objetivo, actual, intentados)
             if nf or nc:
                 print(f"  ajusto el punto de toque en {nf} filas y {nc} columnas", flush=True)
-        tareas = plan(objetivo, actual, args.pintar_blanco)
-        intentados = [seg for _, _, segs in tareas for seg in segs]
+        if ronda > 1 and intentados:
+            # si muchos trazos de la ronda anterior quedaron mal, el juego no alcanza: ir más lento
+            malos = sum(bool((actual[q, a:b + 1] != objetivo[q, a:b + 1]).any()) for q, a, b, _ in intentados)
+            tasa = malos / len(intentados)
+            if len(intentados) >= 20 and tasa > 0.08 and mano.factor < 3.0:
+                mano.escalar_pausas(1.5); mano.factor *= 1.5
+                print(f"  {tasa:.0%} de trazos con fallas: subo las pausas (x{mano.factor:.2f})", flush=True)
+        rematar = ronda > 1 or args.rematar
+        tareas = plan(objetivo, actual, args.pintar_blanco, capas=not args.sin_capas)
+        intentados = [(q, a, b, BLANCO if modo == "borrador" else color)
+                      for modo, color, segs in tareas for q, a, b in segs]
         total = sum(len(s) for _, _, s in tareas)
         hechos = 0
         for modo, color, segs in tareas:
@@ -900,7 +982,7 @@ def dibujar(mano, objetivo, args):
             etiqueta = "borrador" if modo == "borrador" else NOMBRES[color]
             print(f"  {etiqueta}: {len(segs)} trazos", flush=True)
             for q, p0, p1 in segs:
-                mano.trazo(q, p0, p1)
+                mano.trazo(q, p0, p1, rematar)
                 hechos += 1
                 if hechos % 200 == 0:
                     print(f"    {hechos}/{total} trazos ({time.time() - t0:.0f} s)", flush=True)
@@ -936,8 +1018,11 @@ def main():
     ap.add_argument("--diagnostico", action="store_true", help="muestra lo que el script ve en pantalla")
     ap.add_argument("--calibrar", action="store_true",
                     help="fuerza la calibración (se hace sola la primera vez para cada tamaño de ventana)")
+    ap.add_argument("--sin-capas", action="store_true", help="no pintar por capas (más trazos)")
+    ap.add_argument("--rematar", action="store_true",
+                    help="asegurar el último píxel de cada trazo también en la primera ronda (más lento)")
     ap.add_argument("--rondas", type=int, default=6, help="rondas de dibujo y corrección (por defecto 6)")
-    ap.add_argument("--lento", type=float, default=1.0, help="multiplica las pausas (p. ej. 1.5 si se salta trazos)")
+    ap.add_argument("--lento", type=float, default=1.0, help="multiplica las pausas (p. ej. 2 si se salta muchos trazos; el script también las sube solo)")
     ap.add_argument("--volver", action="store_true", help="regresa al workspace anterior al terminar")
     ap.add_argument("--si", action="store_true", help="no pedir confirmación antes de dibujar")
     ap.add_argument("--titulo", default="Ryujinx.*MARIO MAKER 2", help="regex del título de la ventana")
@@ -961,7 +1046,7 @@ def main():
     ws_previo = ryu.so.workspace_actual()
     enfocar(ryu)
     ryu.geometria()
-    pausa = tuple(t * args.lento for t in (0.04, 0.07, 0.07, 0.04))
+    pausa = tuple(t * args.lento for t in PAUSAS_BASE)
     mano = Mano(ryu, pausa)
     try:
         img = capturar_limpio(mano)
@@ -998,9 +1083,9 @@ def main():
             return 0 if not dif.any() else 1
 
         actual = leer_lienzo(ryu, img)
-        tareas = plan(objetivo, actual, args.pintar_blanco)
+        tareas = plan(objetivo, actual, args.pintar_blanco, capas=not args.sin_capas)
         n = sum(len(s) for _, _, s in tareas)
-        print(f"Trazos estimados: {n} (~{n * sum(pausa) / 60:.1f} min)")
+        print(f"Trazos estimados: {n} (~{n * (sum(pausa) + 0.01) / 60:.1f} min la primera ronda)")
         if not args.si:
             ryu.so.volver_workspace(ws_previo)
             input("Enter para empezar (no muevas el mouse mientras dibuja), Ctrl+C para cancelar: ")
@@ -1011,6 +1096,8 @@ def main():
         guardar_png(actual, "lienzo_leido.png")
         dif = int((actual != objetivo).sum())
         if listo:
+            if ryu.ix.any() or ryu.iy.any():
+                ryu.guardar_calibracion()  # recordar los puntos de toque corregidos
             print(f"Listo: el lienzo coincide píxel por píxel con la imagen ({mano.trazos} trazos).")
         else:
             print(f"Terminé con {dif} píxeles distintos. Revisa lienzo_leido.png o vuelve a ejecutar con --lento 1.5.")

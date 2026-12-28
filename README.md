@@ -6,8 +6,8 @@ Script que dibuja una imagen en el lienzo de comentarios de Super Mario Maker 2 
 
 1. Convierte la imagen a los 17 colores de la paleta del juego, en 320 × 180 píxeles.
 2. Lee el lienzo con una captura de pantalla.
-3. Dibuja solo lo que falta, por filas y un color a la vez, con el lápiz de 1 px. Borra lo que sobra con el borrador de 1 px.
-4. Vuelve a capturar, compara píxel por píxel y corrige, hasta 6 rondas.
+3. Dibuja solo lo que falta, por filas y un color a la vez, con el lápiz de 1 px. Pinta por capas: primero los colores con más área, con trazos que pasan por encima de lo que se pinta después. Borra lo que sobra con el borrador de 1 px.
+4. Vuelve a capturar, compara píxel por píxel y corrige, hasta 6 rondas. Si un trazo cayó en otra fila, ajusta el punto de toque y lo recuerda en `calibracion.json`.
 
 La primera vez, para cada tamaño de ventana, calibra la relación entre la posición del mouse y el píxel del lienzo. El resultado se guarda en `calibracion.json`.
 
@@ -47,7 +47,9 @@ No muevas el mouse mientras dibuja. Si detecta movimiento o cambias de ventana, 
 | `--pintar-blanco` | Pintar el blanco con lápiz en vez de dejar el lienzo sin pintar |
 | `--solo-verificar` | Comparar el lienzo con la imagen sin dibujar |
 | `--calibrar` | Repetir la calibración |
-| `--lento 1.5` | Más pausa entre trazos, si se salta alguno |
+| `--lento 2` | Más pausa entre trazos, si se salta muchos (el script también las sube solo) |
+| `--sin-capas` | No pintar por capas (más trazos) |
+| `--rematar` | Asegurar el último píxel de cada trazo desde la primera ronda (más lento) |
 | `--volver` | Volver al workspace anterior al terminar (i3) |
 
 ## Notas
