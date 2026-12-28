@@ -14,7 +14,8 @@ Cómo funciona
 Requisitos
   - Pillow y numpy (pip install -r requirements.txt).
   - Linux: sesión X11, python-xlib y xdotool. i3-msg es opcional (cambia de workspace).
-  - Windows: nada más; usa la API de Windows con ctypes.
+  - Windows: pywin32 y mss (pip install -r requirements.txt); usa PrintWindow para capturar
+    la ventana y la API de Win32 para el mouse.
   - Ryujinx en pantalla completa (F11), sin barra de menú ni barra de estado visibles.
   - Ryujinx con "acceso directo al mouse" DESACTIVADO (así el clic izquierdo es toque de pantalla).
   - El juego abierto en la pantalla de dibujo de comentarios.
@@ -26,6 +27,7 @@ Durante el dibujo no muevas el mouse: si el script detecta movimiento, se detien
 Ctrl+C también lo detiene de forma segura (suelta el botón del mouse).
 """
 import argparse
+import ctypes
 import json
 import os
 import subprocess
@@ -37,6 +39,26 @@ import numpy as np
 from PIL import Image, ImageOps
 
 ES_WINDOWS = sys.platform.startswith("win")
+if ES_WINDOWS:
+    try:
+        import mss
+        import win32api
+        import win32con
+        import win32gui
+        import win32ui
+        WIN_LIBS_OK = True
+    except ImportError:
+        WIN_LIBS_OK = False
+else:
+    WIN_LIBS_OK = False
+
+
+def _safe_print(*a, **kw):
+    """print() tolerante a títulos de ventana con caracteres que la consola Windows no codifica."""
+    try:
+        print(*a, **kw)
+    except UnicodeEncodeError:
+        print(*(str(x).encode("ascii", "replace").decode() for x in a), **kw)
 
 # --------------------------------------------------------------------------------------
 # Constantes del juego
@@ -346,69 +368,160 @@ class SistemaX11:
 
 
 class SistemaWindows:
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
-
     def __init__(self):
-        import ctypes
-        from ctypes import wintypes
-        self.ct, self.wt = ctypes, wintypes
+        if not WIN_LIBS_OK:
+            sys.exit("En Windows faltan librerías: ejecuta  pip install pywin32 mss pillow numpy")
         # Coordenadas en píxeles físicos aunque Windows tenga escalado (125 %, 150 %, ...)
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except (AttributeError, OSError):
             ctypes.windll.user32.SetProcessDPIAware()
-        self.u = ctypes.windll.user32
+        self.hwnd = None
 
     def buscar(self, titulo):
-        patron = re.compile(titulo, re.IGNORECASE)
-        encontrada = []
-        PROTO = self.ct.WINFUNCTYPE(self.wt.BOOL, self.wt.HWND, self.wt.LPARAM)
+        """Busca la ventana del juego de Ryujinx.
+
+        Acepta un regex (p. ej. "Ryujinx" o "Ryujinx.*MARIO MAKER 2"), ignora la ventana
+        de consola/log de Ryujinx y prefiere la ventana grande del juego. En Windows el
+        título del juego trae saltos de línea, por eso se compila con re.DOTALL.
+        """
+        try:
+            patron = re.compile(titulo, re.IGNORECASE | re.DOTALL)
+        except re.error:
+            patron = re.compile(re.escape(titulo), re.IGNORECASE | re.DOTALL)
+        candidatos = []
 
         def revisar(hwnd, _):
-            if self.u.IsWindowVisible(hwnd):
-                n = self.u.GetWindowTextLengthW(hwnd)
-                buf = self.ct.create_unicode_buffer(n + 1)
-                self.u.GetWindowTextW(hwnd, buf, n + 1)
-                if patron.search(buf.value):
-                    encontrada.append(hwnd)
-                    return False
+            if not (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)):
+                return True
+            try:
+                title = win32gui.GetWindowText(hwnd)
+            except Exception:
+                return True
+            if not title or not patron.search(title):
+                return True
+            try:
+                cls = win32gui.GetClassName(hwnd)
+            except Exception:
+                cls = ""
+            if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                return True  # consola clásica o Windows Terminal
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            w, h = right - left, bottom - top
+            if w < 320 or h < 180:
+                return True  # ventana minúscula/minimizada
+            tl = title.lower()
+            es_consola = any(k in tl for k in ("console", "consola", "log de", "ryujinx.exe"))
+            score = w * h
+            if "mario maker" in tl:
+                score += 10_000_000  # el título del juego manda
+            if not es_consola:
+                score += 1_000_000
+            candidatos.append((score, hwnd, title))
             return True
-        self.u.EnumWindows(PROTO(revisar), 0)
-        return encontrada[0] if encontrada else None
+
+        win32gui.EnumWindows(revisar, None)
+        if not candidatos:
+            return None
+        candidatos.sort(key=lambda c: c[0], reverse=True)
+        for _, hwnd, title in candidatos:
+            _safe_print(f"Ventana candidata: {title!r}")
+        _, hwnd, title = candidatos[0]
+        _safe_print(f"Usando ventana: {title!r}")
+        self.hwnd = hwnd
+        return hwnd
 
     def geometria(self, hwnd):
-        """Área cliente (sin bordes ni título) en coordenadas de pantalla."""
-        r = self.wt.RECT()
-        self.u.GetClientRect(hwnd, self.ct.byref(r))
-        p = self.wt.POINT(0, 0)
-        self.u.ClientToScreen(hwnd, self.ct.byref(p))
-        return p.x, p.y, r.right - r.left, r.bottom - r.top
+        """Rectángulo de la ventana en coordenadas de pantalla: x, y, ancho, alto."""
+        self.hwnd = hwnd
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        return left, top, right - left, bottom - top
+
+    def _capturar_printwindow(self, w, h):
+        """Captura el contenido de la ventana aunque esté tapada por otra. Devuelve RGB o None."""
+        hwndDC = srcDC = memDC = bmp = None
+        try:
+            hwndDC = win32gui.GetWindowDC(self.hwnd)
+            srcDC = win32ui.CreateDCFromHandle(hwndDC)
+            memDC = srcDC.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(srcDC, w, h)
+            memDC.SelectObject(bmp)
+            if not ctypes.windll.user32.PrintWindow(self.hwnd, memDC.GetSafeHdc(), 2):
+                return None
+            bits = bmp.GetBitmapBits(True)
+            arr = np.frombuffer(bits, dtype=np.uint8).reshape(h, w, 4)[:, :, :3][:, :, ::-1]
+            return arr.copy()
+        except Exception:
+            return None
+        finally:
+            try:
+                if bmp is not None:
+                    win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+            try:
+                if memDC is not None:
+                    memDC.DeleteDC()
+                if srcDC is not None:
+                    srcDC.DeleteDC()
+                if hwndDC is not None:
+                    win32gui.ReleaseDC(self.hwnd, hwndDC)
+            except Exception:
+                pass
+
+    def _capturar_pantalla(self, x, y, w, h):
+        """Captura la región de pantalla que ocupa la ventana (necesita que esté visible)."""
+        with mss.MSS() as sct:
+            img = np.array(sct.grab({"left": int(x), "top": int(y), "width": int(w), "height": int(h)}))
+        return img[:, :, :3][:, :, ::-1].copy()  # BGRA -> RGB
 
     def capturar(self, x, y, w, h):
-        from PIL import ImageGrab
-        return ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).convert("RGB")
+        if self.hwnd:
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            if (right - left, bottom - top) == (w, h):
+                img = self._capturar_printwindow(w, h)
+                if img is not None and img.any():
+                    return img
+        return self._capturar_pantalla(x, y, w, h)
 
     def activa(self, hwnd):
-        return self.u.GetForegroundWindow() == hwnd
+        return win32gui.GetForegroundWindow() == hwnd
 
     def enfocar(self, hwnd):
-        if self.u.IsIconic(hwnd):
-            self.u.ShowWindow(hwnd, 9)  # SW_RESTORE
-        # Windows solo deja traer una ventana al frente tras una entrada de teclado: se pulsa Alt
-        self.u.keybd_event(0x12, 0, 0, 0)
-        self.u.keybd_event(0x12, 0, 2, 0)
-        self.u.SetForegroundWindow(hwnd)
+        """Trae la ventana al frente. Windows solo deja usar SetForegroundWindow al proceso
+        que ya tiene el foco; si se lanzó desde una terminal, pulsar ALT desbloquea el cambio."""
+        for _ in range(3):
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            try:
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            try:
+                win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+                win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+                win32gui.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return win32gui.GetForegroundWindow() == hwnd
 
     def mover(self, x, y):
-        self.u.SetCursorPos(int(x), int(y))
+        win32api.SetCursorPos((int(x), int(y)))
 
     def boton(self, presionar):
-        self.u.mouse_event(self.MOUSEEVENTF_LEFTDOWN if presionar else self.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN if presionar else win32con.MOUSEEVENTF_LEFTUP,
+                             0, 0, 0, 0)
 
     def puntero(self):
-        p = self.wt.POINT()
-        self.u.GetCursorPos(self.ct.byref(p))
-        return p.x, p.y
+        return win32api.GetCursorPos()
 
     def workspace_actual(self):
         return None
@@ -439,7 +552,8 @@ class Ryujinx:
 
     def cargar_calibracion(self):
         try:
-            datos = json.load(open(RUTA_CALIBRACION))
+            with open(RUTA_CALIBRACION, encoding="utf-8") as f:
+                datos = json.load(f)
         except (OSError, ValueError):
             return False
         if not isinstance(datos.get(self.clave()), dict):
@@ -455,8 +569,11 @@ class Ryujinx:
         return True
 
     def guardar_calibracion(self):
+        if self.lineal is None:
+            return
         try:
-            datos = json.load(open(RUTA_CALIBRACION))
+            with open(RUTA_CALIBRACION, encoding="utf-8") as f:
+                datos = json.load(f)
         except (OSError, ValueError):
             datos = {}
         self.lineal["ajustes"] = {
@@ -464,7 +581,8 @@ class Ryujinx:
             "y": {str(q): int(v) for q, v in enumerate(self.iy) if v},
         }
         datos[self.clave()] = self.lineal
-        json.dump(datos, open(RUTA_CALIBRACION, "w"), indent=1)
+        with open(RUTA_CALIBRACION, "w", encoding="utf-8") as f:
+            json.dump(datos, f, indent=1)
 
     def geometria(self):
         self.wx, self.wy, self.ww, self.wh = self.so.geometria(self.wid)
@@ -491,7 +609,8 @@ class Ryujinx:
                 g = {}
                 for v in range(n):
                     lo, hi = c + v * k, c + (v + 1) * k
-                    g[v] = list(range(int(np.ceil(lo)), int(np.ceil(hi))))
+                    # un píxel de margen a cada lado: la rejilla del juego no es exactamente lineal
+                    g[v] = list(range(int(np.ceil(lo)) - 1, int(np.ceil(hi)) + 1))
                 return g
             cols = grupos(*self.lineal["x"], LIENZO_W)
             filas = grupos(*self.lineal["y"], LIENZO_H)
@@ -635,9 +754,12 @@ class Mano:
             if abs(x - self.ultima[0]) > 1 or abs(y - self.ultima[1]) > 1:
                 raise Interrumpido("Detecté movimiento del mouse. Me detuve para no dibujar donde no es.")
 
-    def _seguridad(self):
+    def _activa(self):
         if not self.ryu.activa():
             raise Interrumpido("La ventana de Ryujinx dejó de estar activa.")
+
+    def _seguridad(self):
+        self._activa()
         if self.ryu.geometria() != self.geom:
             raise Interrumpido("La ventana de Ryujinx cambió de posición o tamaño.")
 
@@ -652,6 +774,7 @@ class Mano:
             self.presionado = False
 
     def tocar(self, x, y):
+        self._activa()
         self.mover(x, y); time.sleep(self.t_mover)
         self.ryu.boton(True); self.presionado = True
         time.sleep(self.t_presion)
@@ -661,6 +784,7 @@ class Mano:
         """Tramo horizontal p0..p1 en la fila q. Los toques sueltos son exactos; en un arrastre el
         juego a veces no pinta el último píxel. Con rematar=True el extremo final se asegura con
         un toque (se usa en las rondas de corrección; en la primera ronda se omite por velocidad)."""
+        self._activa()
         if self.trazos % 40 == 0:
             self._seguridad()
         y = self.ryu.toque_y[q]
@@ -780,18 +904,38 @@ def plan(objetivo, actual, pintar_blanco, capas=True):
     return tareas
 
 
+def _uniforme(objetivo, radio=1):
+    """Máscara de píxeles cuyo vecindario (radio x radio) tiene el mismo color objetivo."""
+    ok = np.ones((LIENZO_H, LIENZO_W), dtype=bool)
+    for dq in range(-radio, radio + 1):
+        for dp in range(-radio, radio + 1):
+            if dq == 0 and dp == 0:
+                continue
+            igual = np.ones_like(ok)  # los vecinos fuera del lienzo no cuentan
+            q0, q1 = max(0, -dq), min(LIENZO_H, LIENZO_H - dq)
+            p0, p1 = max(0, -dp), min(LIENZO_W, LIENZO_W - dp)
+            igual[q0:q1, p0:p1] = (objetivo[q0:q1, p0:p1] ==
+                                   objetivo[q0 + dq:q1 + dq, p0 + dp:p1 + dp])
+            ok &= igual
+    return ok
+
+
 def mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
     """Toca un píxel ya correcto, lejos del cursor del juego, para que el cursor deje de tapar.
-    Pintar un píxel con el color que ya tiene (o borrar uno ya blanco) no cambia el dibujo."""
+    Usa el lápiz fino (1 píxel) con el color que el píxel ya tiene, así no cambia el dibujo.
+    No sirve el borrador: su goma pinta un bloque de 4x4 que el propio cursor taparía."""
     ys, xs = np.nonzero(desconocidos)
     y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
     correcto = (actual == objetivo)
     qq, pp = np.mgrid[0:LIENZO_H, 0:LIENZO_W]
     dist = np.maximum(np.maximum(y0 - qq, qq - y1), np.maximum(x0 - pp, pp - x1))
-    cand = correcto & (dist >= 15)
+    base = correcto & (dist >= 15)
+    cand = base & _uniforme(objetivo, 1)
+    if not cand.any():
+        cand = base
     if not cand.any():
         return False
-    # preferir píxeles blancos (borrador) si no se pinta el blanco, y cercanos al centro
+    # preferir píxeles blancos si no se pinta el blanco, y cercanos al centro
     pref = cand & (objetivo == BLANCO) if not pintar_blanco else cand
     if pref.any():
         cand = pref
@@ -799,10 +943,7 @@ def mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
     i = int(np.argmin((cq - 90) ** 2 + (cp - 160) ** 2))
     q, p = int(cq[i]), int(cp[i])
     k = int(objetivo[q, p])
-    if k == BLANCO and not pintar_blanco:
-        seleccionar(mano, "borrador")
-    else:
-        seleccionar(mano, "lapiz", k)
+    seleccionar(mano, "lapiz", k)
     mano.tocar(mano.ryu.toque_x[p], mano.ryu.toque_y[q])
     return True
 
@@ -839,8 +980,9 @@ def calibrar(mano):
     actual, _ = leer_estado(mano, np.full((LIENZO_H, LIENZO_W), BLANCO), False)
     seleccionar(mano, "lapiz", NOMBRES.index("negro"))
     pendientes = []  # (eje, s_rel, fila/columna fija de búsqueda, zona)
+    # zonas disjuntas entre sí (si se cruzan, los puntos de una ensucian la lectura de la otra)
     zonas = (("x", (150, 8)), ("x", (150, 160)), ("x", (150, 302)),
-             ("y", (2, 140)), ("y", (90, 270)), ("y", (174, 140)))
+             ("y", (2, 140)), ("y", (90, 270)), ("y", (174, 60)))
     for eje, cerca in zonas:
         alto, ancho = (3 * N + 2, 10) if eje == "x" else (10, 3 * N + 2)
         z = _zona_blanca(actual, alto, ancho, cerca)
@@ -1021,11 +1163,13 @@ def main():
     ap.add_argument("--sin-capas", action="store_true", help="no pintar por capas (más trazos)")
     ap.add_argument("--rematar", action="store_true",
                     help="asegurar el último píxel de cada trazo también en la primera ronda (más lento)")
-    ap.add_argument("--rondas", type=int, default=6, help="rondas de dibujo y corrección (por defecto 6)")
+    ap.add_argument("--rondas", type=int, default=10, help="rondas de dibujo y corrección (por defecto 10)")
     ap.add_argument("--lento", type=float, default=1.0, help="multiplica las pausas (p. ej. 2 si se salta muchos trazos; el script también las sube solo)")
     ap.add_argument("--volver", action="store_true", help="regresa al workspace anterior al terminar")
     ap.add_argument("--si", action="store_true", help="no pedir confirmación antes de dibujar")
-    ap.add_argument("--titulo", default="Ryujinx.*MARIO MAKER 2", help="regex del título de la ventana")
+    ap.add_argument("--titulo", default=("Ryujinx" if ES_WINDOWS else "Ryujinx.*MARIO MAKER 2"),
+                    help="regex del título de la ventana (por defecto 'Ryujinx' en Windows, "
+                         "'Ryujinx.*MARIO MAKER 2' en Linux)")
     args = ap.parse_args()
 
     if not args.diagnostico and not args.limpiar and not args.imagen and not args.calibrar:
